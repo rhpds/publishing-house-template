@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Helm
+charts/*.tgz
+Chart.lock
+
+# Python
+__pycache__/
+*.pyc
+.env
+.venv/
+
+# Ansible
+*.retry
+*.tar.gz
+
+# Showroom local build
+www/

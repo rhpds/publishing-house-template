@@ -1,0 +1,201 @@
+---
+# Main Ansible Playbook - Install Web Terminal and Deploy Sample Application
+#
+# This playbook demonstrates Ansible's multi-step workflow capabilities:
+# 1. Install the Web Terminal operator (with wait-for-ready)
+# 2. Generate an SSH keypair (demonstrates capability Helm can't do);
+#    the keypair is stored in the demo-ssh-keypair Secret
+# 3. Deploy a sample httpd application (into the demo namespace the chart creates)
+# 4. Wait for deployment to be ready
+# 5. Create userinfo ConfigMap for RHDP (never the SSH private key)
+#
+# Variables automatically provided by ansible-runner:
+#   - cluster_domain: The cluster's apps domain
+#   - cluster_api_url: The Kubernetes API URL
+#   - namespace: The namespace where the job runs
+
+- name: Deploy Web Terminal with Sample Application
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    # Operator settings - use defaults only if not provided via extra-vars
+    _operator_name: "{{ operator_name | default('web-terminal') }}"
+    _operator_channel: "{{ operator_channel | default('fast') }}"
+    _operator_namespace: "{{ operator_namespace | default('openshift-operators') }}"
+
+    # Demo settings
+    _demo_namespace: "{{ demo_namespace | default('terminal-demo') }}"
+    _app_name: "{{ app_name | default('hello-world') }}"
+    _app_image: "{{ app_image | default('registry.redhat.io/ubi8/httpd-24:latest') }}"
+
+  tasks:
+    # ============================================================================
+    # RBAC DIAGNOSTICS
+    # ============================================================================
+    # The Job runs as the ServiceAccount rendered by this chart
+    # (serviceAccount.name, default ansible-runner) in namespace.name, and is
+    # granted namespace-scoped Roles only - see templates/role.yaml for which
+    # Role applies in which namespace. If a task fails with a permissions
+    # error, find the missing grant instead of widening access. From your
+    # workstation (or any pod with oc):
+    #   oc auth can-i create deployments.apps -n <demo-namespace> \
+    #     --as=system:serviceaccount:<job-namespace>:<serviceAccount.name>
+    #   oc auth can-i create subscriptions.operators.coreos.com \
+    #     -n <operator-namespace> \
+    #     --as=system:serviceaccount:<job-namespace>:<serviceAccount.name>
+    # The Roles the Job uses: Role <release>-demo in the demo namespace
+    # (Deployments, Services, ConfigMaps, Secrets) and Role <release>-operator
+    # in the operator namespace (Subscriptions, ClusterServiceVersions).
+    # Extend rbac.additionalRules (rendered into the demo-namespace Role) or
+    # the operator Role in templates/role.yaml - never grant cluster-admin.
+
+    # =========================================================================
+    # DEPLOYMENT STARTS HERE
+    # =========================================================================
+    - name: Display deployment information
+      ansible.builtin.debug:
+        msg:
+          - "=== Web Terminal Deployment ==="
+          - "Operator: {{ _operator_name }}"
+          - "Channel: {{ _operator_channel }}"
+          - "Demo Namespace: {{ _demo_namespace }}"
+          - "Demo App: {{ _app_name }}"
+          - "Cluster: {{ cluster_domain }}"
+
+    # Step 1: Install the operator
+    - name: Include the operator-install role
+      vars:
+        install_operator_name: "{{ _operator_name }}"
+        install_operator_channel: "{{ _operator_channel }}"
+        install_operator_namespace: "{{ _operator_namespace }}"
+      ansible.builtin.include_role:
+        name: operator-install
+
+    # The demo namespace is created by the chart (see templates/namespace.yaml),
+    # so the job needs no namespace permissions.
+
+    # Step 2: Generate SSH keypair (demonstrates Ansible capability Helm can't do)
+    - name: Generate SSH keypair for demo
+      vars:
+        ssh_keypair_namespace: "{{ _demo_namespace }}"
+        ssh_keypair_secret_name: "demo-ssh-keypair"
+        ssh_keypair_comment: "demo-user@{{ cluster_domain }}"
+      ansible.builtin.include_role:
+        name: generate-ssh-keypair
+
+    - name: SSH keypair generated
+      ansible.builtin.debug:
+        msg: "SSH keypair created - keypair stored in secret {{ _demo_namespace }}/demo-ssh-keypair"
+
+    # Step 3: Deploy sample httpd application
+    - name: Create hello-world Deployment
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: "{{ _app_name }}"
+            namespace: "{{ _demo_namespace }}"
+            labels:
+              demo.redhat.com/application: "web-terminal"
+              app: "{{ _app_name }}"
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: "{{ _app_name }}"
+            template:
+              metadata:
+                labels:
+                  app: "{{ _app_name }}"
+              spec:
+                containers:
+                  - name: httpd
+                    image: "{{ _app_image }}"
+                    ports:
+                      - containerPort: 8080
+                    resources:
+                      limits:
+                        memory: "128Mi"
+                        cpu: "100m"
+                      requests:
+                        memory: "64Mi"
+                        cpu: "50m"
+
+    - name: Create hello-world Service
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: "{{ _app_name }}"
+            namespace: "{{ _demo_namespace }}"
+            labels:
+              demo.redhat.com/application: "web-terminal"
+              app: "{{ _app_name }}"
+          spec:
+            selector:
+              app: "{{ _app_name }}"
+            ports:
+              - port: 8080
+                targetPort: 8080
+
+    # Step 4: Wait for deployment to be ready
+    - name: Wait for hello-world deployment to be ready
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ _app_name }}"
+        namespace: "{{ _demo_namespace }}"
+      register: deployment_info
+      # A rollout is complete only when the new pods, not the old ones, are
+      # ready: observedGeneration caught up with metadata.generation and the
+      # updated and ready counts match spec.replicas.
+      until: >-
+        deployment_info.resources | length > 0 and
+        deployment_info.resources[0].status.observedGeneration | default(0) >= deployment_info.resources[0].metadata.generation and
+        deployment_info.resources[0].status.updatedReplicas | default(0) >= (deployment_info.resources[0].spec.replicas | default(1)) and
+        deployment_info.resources[0].status.readyReplicas | default(0) >= (deployment_info.resources[0].spec.replicas | default(1))
+      retries: 30
+      delay: 10
+
+    - name: Application is ready
+      ansible.builtin.debug:
+        msg: "Application {{ _app_name }} is running and ready!"
+
+    # Step 5: Create userinfo ConfigMap for RHDP
+    # The SSH private key is deliberately not here: it stays in the
+    # demo-ssh-keypair Secret. The userinfo ConfigMap is read by the RHDP
+    # portal and displayed to every lab user.
+    - name: Create userinfo ConfigMap
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: web-terminal-userinfo
+            namespace: "{{ _demo_namespace }}"
+            labels:
+              demo.redhat.com/userinfo: ""
+              demo.redhat.com/application: "web-terminal"
+          data:
+            demo_title: "Web Terminal Demo"
+            access_instructions: "Click the terminal icon (>_) in the OpenShift console to use the Web Terminal."
+            deployment_type: "ansible"
+            operator_name: "{{ _operator_name }}"
+            demo_app: "{{ _app_name }}"
+            demo_namespace: "{{ _demo_namespace }}"
+            cluster_domain: "{{ cluster_domain }}"
+
+    - name: Display completion message
+      ansible.builtin.debug:
+        msg:
+          - "=== Deployment Complete ==="
+          - "Operator: {{ _operator_name }} installed and ready"
+          - "Application: {{ _app_name }} deployed in {{ _demo_namespace }}"
+          - "Web Terminal: Click the (>_) icon in the OpenShift console"

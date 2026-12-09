@@ -1,0 +1,197 @@
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ansible-runner.fullname" . }}
+  namespace: {{ .Values.namespace.name }}
+  labels:
+    {{- include "ansible-runner.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: {{ .Values.syncWave.job | quote }}
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  {{- if gt (.Values.job.ttlSecondsAfterFinished | int) 0 }}
+  ttlSecondsAfterFinished: {{ .Values.job.ttlSecondsAfterFinished }}
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "ansible-runner.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      restartPolicy: {{ .Values.job.restartPolicy }}
+      containers:
+      - name: ansible-runner
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        env:
+        # Cluster information (automatically provided by field content workload)
+        - name: CLUSTER_DOMAIN
+          value: "{{ .Values.deployer.domain | default "apps.cluster.example.com" }}"
+        - name: CLUSTER_API_URL
+          value: "{{ .Values.deployer.apiUrl | default "https://api.cluster.example.com:6443" }}"
+        - name: ANSIBLE_CONFIG
+          value: "/tmp/ansible/ansible.cfg"
+        - name: KUBECONFIG
+          value: "/tmp/ansible/kubeconfig"
+        # Git repository configuration
+        - name: GIT_REPO_URL
+          value: {{ .Values.ansible.repository.url | quote }}
+        - name: GIT_REPO_BRANCH
+          value: {{ .Values.ansible.repository.branch | quote }}
+        - name: PLAYBOOK_PATH
+          value: {{ .Values.ansible.playbook | quote }}
+        - name: NAMESPACE
+          value: {{ .Values.namespace.name | quote }}
+        # Extra variables as JSON, never interpolated into a shell command
+        # line. The playbook run reads them from a file (see below), so values
+        # with spaces or quotes survive and stay out of logs and the process
+        # list.
+        - name: EXTRA_VARS_JSON
+          value: {{ .Values.ansible.extraVars | default dict | toJson | quote }}
+        {{- if .Values.ansible.repository.secretName }}
+        # Git credentials (if using private repository)
+        - name: GIT_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.ansible.repository.secretName }}
+              key: username
+        - name: GIT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.ansible.repository.secretName }}
+              key: password
+        {{- end }}
+
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -euo pipefail
+
+          echo "=== Ansible Runner Job Starting ==="
+          echo "Repository: $GIT_REPO_URL"
+          echo "Branch: $GIT_REPO_BRANCH"
+          echo "Playbook: $PLAYBOOK_PATH"
+          echo "Namespace: $NAMESPACE"
+
+          # Create working directory
+          mkdir -p /tmp/ansible
+          cd /tmp/ansible
+
+          # Install Ansible and required packages
+          echo "=== Installing Python packages ==="
+          pip install --quiet --upgrade pip
+          pip install --quiet -r /config/requirements.txt
+
+          # Install required Ansible collections
+          echo "=== Installing Ansible collections ==="
+          while read collection; do
+            [ -z "$collection" ] || ansible-galaxy collection install "$collection" --force
+          done < /config/collections.txt
+
+          # Copy Ansible configuration
+          cp /config/ansible.cfg /tmp/ansible/
+          cp /config/inventory.yaml /tmp/ansible/
+
+          # Create kubeconfig from service account token
+          echo "=== Creating kubeconfig ==="
+          cat > /tmp/ansible/kubeconfig << 'KUBECONFIG_EOF'
+          apiVersion: v1
+          kind: Config
+          clusters:
+          - name: default
+            cluster:
+              certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              server: https://kubernetes.default.svc
+          contexts:
+          - name: default
+            context:
+              cluster: default
+              user: default
+          current-context: default
+          users:
+          - name: default
+            user:
+              tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+          KUBECONFIG_EOF
+
+          # Clone the Git repository with playbooks. When credentials are
+          # configured for a private repository, git asks the askpass helper
+          # below for them, so no credential ever appears in the command
+          # line, the remote URL, or the logs.
+          {{- if .Values.ansible.repository.secretName }}
+          cat > /tmp/ansible/git-askpass.sh << 'ASKPASS_EOF'
+          #!/bin/bash
+          if [[ "$1" == *Username* ]]; then
+            printf '%s' "$GIT_USERNAME"
+          else
+            printf '%s' "$GIT_PASSWORD"
+          fi
+          ASKPASS_EOF
+          chmod 700 /tmp/ansible/git-askpass.sh
+          export GIT_ASKPASS=/tmp/ansible/git-askpass.sh
+          export GIT_TERMINAL_PROMPT=0
+          {{- end }}
+          echo "=== Cloning playbook repository ==="
+          git clone --branch "${GIT_REPO_BRANCH}" "${GIT_REPO_URL}" /tmp/ansible/playbooks
+
+          {{- if .Values.ansible.repository.path }}
+          cd "/tmp/ansible/playbooks/{{ .Values.ansible.repository.path }}"
+          {{- else }}
+          cd /tmp/ansible/playbooks
+          {{- end }}
+
+          # Install any additional requirements from the playbook repository
+          if [ -f requirements.yml ]; then
+            echo "=== Installing requirements.yml ==="
+            ansible-galaxy install -r requirements.yml
+          fi
+
+          if [ -f requirements.txt ]; then
+            echo "=== Installing requirements.txt ==="
+            pip install --quiet -r requirements.txt
+          fi
+
+          # Build the extra variables file from the JSON env var plus the
+          # deployer-provided cluster settings. Values are never printed and
+          # never reach a command line; the file is mode 0600.
+          echo "=== Preparing extra variables ==="
+          python3 - << 'PYEOF'
+          import json
+          import os
+
+          extra = json.loads(os.environ.get("EXTRA_VARS_JSON") or "{}")
+          extra["cluster_domain"] = os.environ["CLUSTER_DOMAIN"]
+          extra["cluster_api_url"] = os.environ["CLUSTER_API_URL"]
+          extra["namespace"] = os.environ["NAMESPACE"]
+          with open("/tmp/ansible/extra-vars.json", "w", encoding="utf-8") as fh:
+              json.dump(extra, fh)
+          os.chmod("/tmp/ansible/extra-vars.json", 0o600)
+          PYEOF
+
+          # Run the playbook
+          echo "=== Executing Ansible Playbook ==="
+          echo "Playbook: $PLAYBOOK_PATH"
+
+          ansible-playbook \
+            -i /tmp/ansible/inventory.yaml \
+            --extra-vars @/tmp/ansible/extra-vars.json \
+            -v \
+            "${PLAYBOOK_PATH}"
+
+          echo "=== Ansible Runner Job Completed Successfully ==="
+
+        volumeMounts:
+        - name: config
+          mountPath: /config
+          readOnly: true
+
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+
+      volumes:
+      - name: config
+        configMap:
+          name: {{ include "ansible-runner.fullname" . }}-config

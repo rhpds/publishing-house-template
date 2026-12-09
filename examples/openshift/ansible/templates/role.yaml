@@ -1,0 +1,60 @@
+{{- if .Values.rbac.create }}
+{{- $demoNs := .Values.ansible.extraVars.demo_namespace | default "terminal-demo" }}
+{{- $opNs := .Values.ansible.extraVars.operator_namespace | default "openshift-operators" }}
+---
+# Namespace-scoped Roles for the two namespaces the example manages. There
+# is deliberately no ClusterRole: the demo namespace is created by this
+# chart, and the operator namespace is OLM's and already exists, so the job
+# needs no cluster-scoped permissions at all.
+# Rule sets:
+# - Demo namespace: the sample application, its Service, the userinfo
+#   ConfigMap and the SSH keypair Secret.
+# - Operator namespace: the operator's Subscription (create once; OLM drives
+#   the install) and ClusterServiceVersion (read-only, to wait for ready).
+# The namespaces come from ansible.extraVars.demo_namespace (default
+# terminal-demo) and ansible.extraVars.operator_namespace (default
+# openshift-operators), so the chart, the Roles and the playbook agree.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "ansible-runner.fullname" . }}-demo
+  namespace: {{ $demoNs }}
+  labels:
+    {{- include "ansible-runner.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: {{ .Values.syncWave.rbac | quote }}
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["create", "get", "list", "patch"]
+- apiGroups: [""]
+  resources: ["configmaps", "secrets", "services"]
+  verbs: ["create", "get", "list", "patch"]
+# Additional rules as specified in values, narrowed to this namespace.
+{{- with .Values.rbac.additionalRules }}
+{{- toYaml . | nindent 0 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "ansible-runner.fullname" . }}-operator
+  namespace: {{ $opNs }}
+  labels:
+    {{- include "ansible-runner.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: {{ .Values.syncWave.rbac | quote }}
+# Subscriptions are created once (OLM drives the install from there); CSVs
+# are only read to wait for the operator to become ready. To watch install
+# plans while debugging, add them here:
+# - apiGroups: ["operators.coreos.com"]
+#   resources: ["installplans"]
+#   verbs: ["get", "list", "watch"]
+rules:
+- apiGroups: ["operators.coreos.com"]
+  resources: ["subscriptions"]
+  verbs: ["create", "get", "list"]
+- apiGroups: ["operators.coreos.com"]
+  resources: ["clusterserviceversions"]
+  verbs: ["get", "list"]
+{{- end }}

@@ -1,0 +1,44 @@
+{{- if .Values.rbac.create }}
+{{- $demoNs := .Values.ansible.extraVars.demo_namespace | default "terminal-demo" }}
+{{- $opNs := .Values.ansible.extraVars.operator_namespace | default "openshift-operators" }}
+---
+# Binds the demo-namespace Role to the job's ServiceAccount. The
+# ServiceAccount lives in the job's namespace; the RoleBinding lives in the
+# namespace it grants access to.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "ansible-runner.fullname" . }}-demo
+  namespace: {{ $demoNs }}
+  labels:
+    {{- include "ansible-runner.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: {{ .Values.syncWave.rbac | quote }}
+subjects:
+- kind: ServiceAccount
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Values.namespace.name }}
+roleRef:
+  kind: Role
+  name: {{ include "ansible-runner.fullname" . }}-demo
+  apiGroup: rbac.authorization.k8s.io
+---
+# Binds the operator-namespace Role to the job's ServiceAccount.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "ansible-runner.fullname" . }}-operator
+  namespace: {{ $opNs }}
+  labels:
+    {{- include "ansible-runner.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: {{ .Values.syncWave.rbac | quote }}
+subjects:
+- kind: ServiceAccount
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Values.namespace.name }}
+roleRef:
+  kind: Role
+  name: {{ include "ansible-runner.fullname" . }}-operator
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

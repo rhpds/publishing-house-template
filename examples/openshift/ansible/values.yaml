@@ -1,0 +1,103 @@
+# Ansible Example - GitOps Configuration
+# Installs Web Terminal operator and deploys a sample application
+
+# Job configuration
+job:
+  name: ansible-demo
+  ttlSecondsAfterFinished: 600
+  restartPolicy: Never
+
+# Namespace where the ansible-runner job runs
+# NOTE: Do NOT use openshift-operators - that namespace is for operators only
+namespace:
+  name: ansible-runner
+  create: true
+
+# Git repository containing your Ansible playbooks
+ansible:
+  repository:
+    # IMPORTANT: Update this to point to YOUR playbook repository
+    url: "https://github.com/{{ ph.repo_full_name }}"
+    branch: "main"
+    # Path within the repo to the playbooks directory
+    path: "examples/openshift/ansible/playbooks"
+
+  # Main playbook to execute
+  playbook: "site.yml"
+
+  # Python packages to install
+  requirements:
+    - ansible-core
+    - ansible-runner
+    - kubernetes
+    - openshift
+    - PyYAML
+    - requests
+
+  # Ansible collections (pinned for ansible-core 2.15.x compatibility)
+  collections:
+    - kubernetes.core:==3.2.0
+    - community.general:==9.5.0
+    - community.crypto:==2.22.3
+
+  # Extra variables passed to the playbook. demo_namespace and
+  # operator_namespace name the namespaces the chart creates and binds
+  # namespace-scoped Roles to; the chart, the Roles and the playbook all
+  # derive them from these values, so change them here only.
+  extraVars:
+    operator_name: "web-terminal"
+    operator_channel: "fast"
+    # Namespace the operator's Subscription and ClusterServiceVersion live in.
+    # The chart creates the operator Role/RoleBinding in this namespace and
+    # passes it to the playbook, so chart and playbook always agree.
+    operator_namespace: "openshift-operators"
+    demo_namespace: "terminal-demo"
+    app_name: "hello-world"
+
+# Container configuration
+image:
+  repository: registry.redhat.io/ubi8/python-39
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# Resource limits and requests
+resources:
+  requests:
+    cpu: "200m"
+    memory: "256Mi"
+  limits:
+    cpu: "1000m"
+    memory: "1Gi"
+
+# RBAC - permissions for the playbook. The chart renders namespace-scoped
+# Roles and RoleBindings only; there is no ClusterRole. The demo namespace
+# comes from ansible.extraVars.demo_namespace (default terminal-demo) and the
+# operator namespace from ansible.extraVars.operator_namespace (default
+# openshift-operators); both are created by this chart, so Roles can be bound
+# to them at sync time.
+# additionalRules is rendered into the demo-namespace Role; keep it narrow.
+# To grant more in the operator namespace, edit the operator Role in
+# templates/role.yaml (it holds Subscriptions and ClusterServiceVersions).
+rbac:
+  create: true
+  additionalRules:
+    # Required for exposing applications with an OpenShift route
+    - apiGroups: ["route.openshift.io"]
+      resources: ["routes"]
+      verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+# ServiceAccount for the job's pod (rendered independently of the RBAC rules)
+serviceAccount:
+  name: ansible-runner
+  create: true
+  annotations: {}
+
+# Sync wave for ArgoCD deployment order
+syncWave:
+  rbac: "1"
+  job: "2"
+
+# Values injected by field content workload
+deployer:
+  domain: ""
+  apiUrl: ""

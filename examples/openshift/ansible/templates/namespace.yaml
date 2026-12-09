@@ -1,0 +1,26 @@
+{{- $demoNs := .Values.ansible.extraVars.demo_namespace | default "terminal-demo" }}
+{{- if .Values.namespace.create }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.namespace.name }}
+  labels:
+    {{- include "ansible-runner.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+{{- end }}
+---
+# The demo namespace the sample application is deployed into. It is created
+# by the chart (not the playbook) so the namespace-scoped Roles in role.yaml
+# can be bound to it at sync time. Its name comes from
+# ansible.extraVars.demo_namespace so the chart, the Roles and the playbook
+# always agree.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $demoNs }}
+  labels:
+    demo.redhat.com/application: "web-terminal"
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
